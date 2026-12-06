@@ -131,7 +131,7 @@ def read_pending():
         sys.exit(f"[error] column '{due_col}' not found (separator '{delim}'). Columns: {list(rows[0])}")
     pending, seen = [], set()
     for row in rows:
-        due = "".join(row.get(due_col, "").split()).upper()  # "26br 0021432145" -> "26BR0021432145"
+        due = "".join(row.get(due_col, "").split()).upper()  # "26br 000000001-0" -> "26BR000000001-0"
         if due and not row.get(cleared_col, "") and due not in seen:
             seen.add(due)
             pending.append(due)
