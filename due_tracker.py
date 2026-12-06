@@ -15,6 +15,10 @@ Configuration (environment variables):
   ROLE_TYPE          Siscomex profile (default: IMPEXP)
   WEBHOOK_URL        optional: POST {"due": ..., "data_atualizacao": "dd/mm/yyyy"} for each cleared DU-E
   OUTPUT_CSV         optional: append "due,cleared_on,status" lines to this file
+  CSV_DELIMITER      optional: force the CSV separator ("," or ";"); detected by default
+
+Exit code: 1 when the portal answered none of the pending DU-Es (outage), so a scheduled
+run shows up as failed; a single DU-E that fails is skipped and checked again next run.
 
 Usage:  python due_tracker.py
 """
@@ -36,12 +40,27 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 ROLE_TYPE = os.environ.get("ROLE_TYPE", "IMPEXP")
 
 
+def check_pem(data, where):
+    """Exits with a clear message unless the PEM holds both a certificate and a private key."""
+    text = data.decode("ascii", "replace")
+    if "-----BEGIN CERTIFICATE-----" not in text:
+        sys.exit(f"[error] {where}: no certificate found (expected a PEM with -----BEGIN CERTIFICATE-----)")
+    if "PRIVATE KEY-----" not in text:
+        sys.exit(f"[error] {where}: no private key found (the PEM needs the certificate AND its key)")
+    if "ENCRYPTED PRIVATE KEY" in text or "Proc-Type: 4,ENCRYPTED" in text:
+        sys.exit(f"[error] {where}: the private key is password-protected; export it without a password (see README)")
+
+
 def load_certificate():
-    """Return (pem_path, is_temporary). Exits if no certificate is configured."""
+    """Return (pem_path, is_temporary). Exits if no certificate is configured.
+    requests can only load a client key from a file, so a base64 secret is written to a
+    private temp file (mode 600) that main() deletes on every exit path except a hard kill."""
     path = os.environ.get("CERT_PEM_PATH")
     if path:
         if not os.path.exists(path):
             sys.exit(f"[error] CERT_PEM_PATH not found: {path}")
+        with open(path, "rb") as f:
+            check_pem(f.read(), "CERT_PEM_PATH")
         return path, False
     b64 = os.environ.get("CERT_PEM_B64")
     if not b64:
@@ -50,7 +69,8 @@ def load_certificate():
         data = base64.b64decode(b64.strip(), validate=True)
     except Exception as e:
         sys.exit(f"[error] CERT_PEM_B64 is not valid base64: {e}")
-    fd, tmp = tempfile.mkstemp(suffix=".pem")
+    check_pem(data, "CERT_PEM_B64")
+    fd, tmp = tempfile.mkstemp(suffix=".pem")  # created with mode 600
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     os.chmod(tmp, 0o600)
@@ -69,8 +89,11 @@ def authenticate(cert_path):
         raise RuntimeError(f"could not reach Portal Único: {e}")
     if r.status_code != 200:
         raise RuntimeError(f"authentication failed: HTTP {r.status_code} {r.text[:300]}")
-    jwt = r.headers.get("set-token") or r.headers.get("Set-Token")
-    csrf = r.headers.get("x-csrf-token") or r.headers.get("X-CSRF-Token") or jwt
+    # r.headers is case-insensitive, so one lookup covers Set-Token / set-token
+    jwt = r.headers.get("set-token")
+    if not jwt:
+        raise RuntimeError("authentication answered 200 but sent no token (set-token header)")
+    csrf = r.headers.get("x-csrf-token") or jwt  # the portal accepts the JWT when it sends no CSRF token
     session.headers.update({
         "Authorization": jwt,
         "x-csrf-token": csrf,
@@ -90,17 +113,25 @@ def read_pending():
     cleared_col = os.environ.get("CLEARED_COLUMN", "Averbação")
     if src.startswith(("http://", "https://")):
         with urllib.request.urlopen(src, timeout=60) as r:
-            text = r.read().decode("utf-8-sig")
+            raw = r.read()
     else:
-        with open(src, encoding="utf-8-sig") as f:
-            text = f.read()
-    rows = list(csv.DictReader(io.StringIO(text)))
+        with open(src, "rb") as f:
+            raw = f.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252")  # Excel "CSV" on Windows in Portuguese
+    delim = os.environ.get("CSV_DELIMITER")
+    if not delim:
+        header = text.splitlines()[0] if text else ""
+        delim = ";" if header.count(";") > header.count(",") else ","
+    rows = list(csv.DictReader(io.StringIO(text), delimiter=delim))
     rows = [{(k or "").strip(): (v or "").strip() for k, v in row.items()} for row in rows]
     if rows and due_col not in rows[0]:
-        sys.exit(f"[error] column '{due_col}' not found. Columns: {list(rows[0])}")
+        sys.exit(f"[error] column '{due_col}' not found (separator '{delim}'). Columns: {list(rows[0])}")
     pending, seen = [], set()
     for row in rows:
-        due = row.get(due_col, "")
+        due = "".join(row.get(due_col, "").split()).upper()  # "26br 0021432145" -> "26BR0021432145"
         if due and not row.get(cleared_col, "") and due not in seen:
             seen.add(due)
             pending.append(due)
@@ -108,19 +139,41 @@ def read_pending():
 
 
 def query_due(session, cert_path, due, attempts=3):
-    """Returns (response, session); re-authenticates on network errors."""
+    """Returns (data, reason, session). data is the DU-E JSON, or None with the reason it failed.
+    Network errors, 401/403 (expired token), 429/5xx and non-JSON pages (maintenance) retry with
+    a fresh session; 404 does not retry."""
     url = f"{PORTAL}/due/api/ext/due/numero-da-due/{due}"
+    reason = ""
     for i in range(attempts):
         try:
-            return session.get(url, timeout=15), session
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            print(f"   unstable connection, attempt {i + 1}/{attempts}")
-            time.sleep(3)
-            try:
-                session = authenticate(cert_path)
-            except Exception:
-                pass
-    return None, session
+            resp = session.get(url, timeout=30)
+            # the portal rotates tokens on responses (headers are case-insensitive in requests)
+            if resp.headers.get("x-csrf-token"):
+                session.headers["x-csrf-token"] = resp.headers["x-csrf-token"]
+            if resp.headers.get("set-token"):
+                session.headers["Authorization"] = resp.headers["set-token"]
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return data, "", session
+                reason = "unexpected JSON"
+            else:
+                reason = f"HTTP {resp.status_code}"
+                if resp.status_code == 404:
+                    return None, "HTTP 404 (DU-E not found)", session
+        except ValueError:
+            reason = "answer is not JSON (portal under maintenance?)"
+        except requests.exceptions.RequestException as e:
+            reason = f"connection: {type(e).__name__}"
+        if i == attempts - 1:
+            break
+        print(f"   attempt {i + 1}/{attempts} failed ({reason}), retrying")
+        time.sleep(5 * (i + 1))
+        try:
+            session = authenticate(cert_path)
+        except RuntimeError as e:
+            reason = f"re-authentication failed: {e}"
+    return None, reason, session
 
 
 def status_of(data):
@@ -129,15 +182,15 @@ def status_of(data):
 
 
 def cleared_date(data):
-    """Clearance date as dd/mm/yyyy (today if the API doesn't send it)."""
-    raw = data.get("dataDaAverbacao")
-    if raw:
+    """Clearance date as dd/mm/yyyy, or None when the API doesn't send a readable one
+    (never guessed: a wrong date would be written to your sheet)."""
+    raw = str(data.get("dataDaAverbacao") or "").strip()
+    for fmt, size in (("%Y-%m-%d", 10), ("%d/%m/%Y", 10)):
         try:
-            y, m, d = str(raw).split("T")[0].split("-")
-            return f"{d}/{m}/{y}"
+            return datetime.strptime(raw[:size], fmt).strftime("%d/%m/%Y")
         except ValueError:
             pass
-    return datetime.now().strftime("%d/%m/%Y")
+    return None
 
 
 def report(due, date, status):
@@ -145,8 +198,16 @@ def report(due, date, status):
     out = os.environ.get("OUTPUT_CSV")
     note = ""
     if webhook:
-        r = requests.post(webhook, json={"due": due, "data_atualizacao": date}, timeout=30)
-        note = f" | webhook: HTTP {r.status_code}"
+        # the URL often carries a token (Apps Script, n8n): it is never printed
+        for attempt in range(2):
+            try:
+                r = requests.post(webhook, json={"due": due, "data_atualizacao": date}, timeout=30)
+                note = f" | webhook: HTTP {r.status_code}"
+                if r.status_code < 500:
+                    break
+            except requests.exceptions.RequestException as e:
+                note = f" | webhook failed: {type(e).__name__}"
+            time.sleep(3)
     if out:
         new = not os.path.exists(out)
         with open(out, "a", newline="", encoding="utf-8") as f:
@@ -164,24 +225,27 @@ def main():
         print("Authenticated on Portal Único Siscomex.")
         pending = read_pending()
         print(f"{len(pending)} pending DU-E(s).")
+        answered = 0
         for due in pending:
             print(f"- {due}")
-            resp, session = query_due(session, cert_path, due)
-            if resp is None or resp.status_code != 200:
-                print(f"   error: {resp.status_code if resp is not None else 'timeout'}")
+            data, reason, session = query_due(session, cert_path, due)
+            if data is None:
+                print(f"   skipped ({reason}); checked again next run")
                 continue
-            # the portal rotates tokens on every response
-            if "x-csrf-token" in resp.headers:
-                session.headers["x-csrf-token"] = resp.headers["x-csrf-token"]
-            if "set-token" in resp.headers:
-                session.headers["Authorization"] = resp.headers["set-token"]
-            data = resp.json()
+            answered += 1
             status = status_of(data)
             if "AVERBADA" in status:
-                report(due, cleared_date(data), status)
+                date = cleared_date(data)
+                if date:
+                    report(due, date, status)
+                else:
+                    print(f"   {status}, but the portal sent no clearance date; checked again next run")
             else:
                 print(f"   {status or 'checked'}: not cleared yet")
             time.sleep(1.5)
+        if pending and answered == 0:
+            raise RuntimeError(f"the portal answered none of the {len(pending)} DU-E(s); nothing was lost, the next run checks them again")
+        print(f"Done: {answered} of {len(pending)} DU-E(s) checked.")
     except RuntimeError as e:
         sys.exit(f"[error] {e}")
     finally:
