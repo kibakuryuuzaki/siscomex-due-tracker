@@ -15,6 +15,8 @@ concurrency:
 
 jobs:
   check:
+    # the public showcase repo has no certificate; scheduled runs only happen in copies that set the secrets
+    if: github.event_name == 'workflow_dispatch' || github.repository != 'kibakuryuuzaki/siscomex-due-tracker'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
